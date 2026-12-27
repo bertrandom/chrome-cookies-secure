@@ -40,6 +40,12 @@ If you are working on these platforms you should install these manually after ru
 - `keytar` is required
 - `npm i keytar@7.9.0`
 
+#### For Linux
+
+- `secret-tool` is required if Chrome keeps its encryption key in GNOME Keyring or another Secret Service keyring
+- `apt install libsecret-tools` (Debian, Ubuntu) or `dnf install libsecret` (Fedora)
+- KWallet is not supported
+
 ## API
 
 getCookies(url[,format],callback,profile)

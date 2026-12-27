@@ -12,6 +12,7 @@ const url = require('url');
 const crypto = require('crypto');
 const os = require('os');
 const fs = require('fs');
+const { execFileSync } = require('child_process');
 
 let dpapi,
   ITERATIONS,
@@ -66,6 +67,28 @@ function getDerivedKey(callback) {
     callback(null, null);
   }
 }
+
+/**
+ * Chrome on Linux encrypts "v11" values with a password kept in the desktop keyring.
+ * keytar cannot look it up, because Chrome stores it under an "application" attribute.
+ */
+const getLinuxKeyringKey = (cookiesPath) => {
+  const application = cookiesPath.includes('/chromium/') ? 'chromium' : 'chrome';
+
+  try {
+    const password = execFileSync('secret-tool', ['lookup', 'application', application], {
+      encoding: 'utf8',
+      stdio: 'pipe', // keeps stderr out of the caller's terminal, it is part of err.message
+    });
+    return crypto.pbkdf2Sync(password, SALT, ITERATIONS, KEYLENGTH, 'sha1');
+  } catch (err) {
+    throw new Error(
+      `Cookies are encrypted with the ${application} key from the desktop keyring, which could not be read: ${err.message}`,
+    );
+  }
+};
+
+const isV11 = (encryptedValue) => encryptedValue.slice(0, 3).toString() === 'v11';
 
 const pathIdentifiers = ['/', '\\'];
 
@@ -338,6 +361,7 @@ const getCookies = async (uri, format, callback, profileOrPath) => {
 
     db.serialize(function() {
       const cookies = [];
+      let keyringKey, keyringError;
 
       const domain = tld.getDomain(uri);
 
@@ -379,6 +403,13 @@ const getCookies = async (uri, format, callback, profileOrPath) => {
                 tag = encryptedValue.slice(encryptedValue.length - 16, encryptedValue.length);
                 encryptedValue = encryptedValue.slice(15, encryptedValue.length - 16);
                 cookie.value = decryptAES256GCM(key, encryptedValue, nonce, tag).toString('utf-8');
+              }
+            } else if (process.platform === 'linux' && isV11(encryptedValue)) {
+              try {
+                keyringKey = keyringKey || (!keyringError && getLinuxKeyringKey(path));
+                cookie.value = keyringKey ? decrypt(keyringKey, encryptedValue) : '';
+              } catch (err) {
+                keyringError = err;
               }
             } else {
               cookie.value = decrypt(derivedKey, encryptedValue);
@@ -427,6 +458,9 @@ const getCookies = async (uri, format, callback, profileOrPath) => {
           db.close(function(err) {
             if (!err) {
               dbClosed = true;
+            }
+            if (keyringError) {
+              return callback(keyringError);
             }
             return callback(null, output);
           });

@@ -22,11 +22,12 @@ const rows = [
 
 // Linux Chrome "v10" encryption: AES-128-CBC, key from the fixed password 'peanuts',
 // plaintext prefixed with the SHA-256 of host_key (Chrome 130+)
-const encryptLinuxV10 = (hostKey, value) => {
-  const key = crypto.pbkdf2Sync('peanuts', 'saltysalt', 1, 16, 'sha1');
+// "v11" is the same with a password from the desktop keyring
+const encryptLinux = (hostKey, value, version = 'v10', password = 'peanuts') => {
+  const key = crypto.pbkdf2Sync(password, 'saltysalt', 1, 16, 'sha1');
   const cipher = crypto.createCipheriv('aes-128-cbc', key, Buffer.alloc(16, ' '));
   const plaintext = Buffer.concat([crypto.createHash('sha256').update(hostKey).digest(), Buffer.from(value)]);
-  return Buffer.concat([Buffer.from('v10'), cipher.update(plaintext), cipher.final()]);
+  return Buffer.concat([Buffer.from(version), cipher.update(plaintext), cipher.final()]);
 };
 
 describe('chrome-cookies-secure unit tests', function() {
@@ -118,7 +119,7 @@ describe('chrome-cookies-secure unit tests', function() {
     const encryptedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-cookies-secure-'));
     const encryptedPath = path.join(encryptedDir, 'Cookies');
     await createCookiesDb(encryptedPath, [
-      ['.example.com', '/', 0, 0, 'encrypted', '', encryptLinuxV10('.example.com', 'secret-value')],
+      ['.example.com', '/', 0, 0, 'encrypted', '', encryptLinux('.example.com', 'secret-value')],
     ]);
 
     try {
@@ -127,5 +128,70 @@ describe('chrome-cookies-secure unit tests', function() {
     } finally {
       fs.rmSync(encryptedDir, { recursive: true, force: true });
     }
+  });
+
+  describe('Linux v11 cookies', function() {
+    const realPath = process.env.PATH;
+    let keyringDir;
+
+    // Puts a secret-tool in PATH that knows the given application -> password pairs, instead of a real keyring
+    const stubSecretTool = (passwords) => {
+      const cases = Object.entries(passwords).map(([app, password]) =>
+        `"lookup application ${app}") printf '${password}';;`
+      );
+      fs.writeFileSync(
+        path.join(keyringDir, 'secret-tool'),
+        `#!/bin/sh\ncase "$*" in ${cases.join(' ')} *) exit 1;; esac\n`,
+        { mode: 0o755 },
+      );
+    };
+
+    const createV11Db = async (...segments) => {
+      const dir = path.join(keyringDir, ...segments);
+      fs.mkdirSync(dir, { recursive: true });
+      await createCookiesDb(path.join(dir, 'Cookies'), [
+        ['.example.com', '/', 0, 0, 'basic', '', encryptLinux('.example.com', 'basic-value')],
+        ['.example.com', '/', 0, 0, 'keyring', '', encryptLinux('.example.com', 'keyring-value', 'v11', 'fixture')],
+      ]);
+      return path.join(dir, 'Cookies');
+    };
+
+    beforeEach(function() {
+      if (!isLinux) {
+        this.skip();
+      }
+      keyringDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-cookies-secure-'));
+      process.env.PATH = keyringDir;
+    });
+
+    afterEach(function() {
+      process.env.PATH = realPath;
+      if (keyringDir) {
+        fs.rmSync(keyringDir, { recursive: true, force: true });
+      }
+    });
+
+    it('are decrypted with the Chrome password from the keyring, next to v10 cookies', async () => {
+      stubSecretTool({ chrome: 'fixture', chromium: 'other' });
+      const cookies = await chrome.getCookiesPromised(url, 'object', await createV11Db('google-chrome', 'Default'));
+      assert.deepStrictEqual(cookies, { basic: 'basic-value', keyring: 'keyring-value' });
+    });
+
+    it('use the Chromium password for a Chromium profile', async () => {
+      stubSecretTool({ chrome: 'other', chromium: 'fixture' });
+      const cookies = await chrome.getCookiesPromised(url, 'object', await createV11Db('chromium', 'Default'));
+      assert.deepStrictEqual(cookies, { basic: 'basic-value', keyring: 'keyring-value' });
+    });
+
+    it('are reported when the keyring has no password', async () => {
+      stubSecretTool({});
+      const cookiesDb = await createV11Db('google-chrome', 'Default');
+      await assert.rejects(chrome.getCookiesPromised(url, 'object', cookiesDb), /chrome key from the desktop keyring/);
+    });
+
+    it('are reported when secret-tool is not installed', async () => {
+      const cookiesDb = await createV11Db('google-chrome', 'Default');
+      await assert.rejects(chrome.getCookiesPromised(url, 'object', cookiesDb), /secret-tool ENOENT/);
+    });
   });
 });
