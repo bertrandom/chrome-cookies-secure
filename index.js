@@ -14,8 +14,7 @@ const os = require('os');
 const fs = require('fs');
 
 let dpapi,
-  ITERATIONS,
-  dbClosed = false;
+  ITERATIONS;
 
 const KEYLENGTH = 16;
 const SALT = 'saltysalt';
@@ -298,6 +297,14 @@ const getOutput = (format, validCookies, domain, uri) => {
 	object - key/value of name/value pairs, overlapping names are overwritten
  */
 
+const describeDatabaseError = (err, cookiesPath) => {
+  const lockedHint = ['SQLITE_CANTOPEN', 'SQLITE_BUSY'].includes(err.code)
+    ? '. If the browser is running it may have locked the file, close it and try again'
+    : '';
+  err.message = `Could not read the cookies database ${cookiesPath}: ${err.message}${lockedHint}`;
+  return err;
+};
+
 /**
  * @param {*} uri - the site to retrieve cookies for
  * @param {*} format - the format you want the cookies returned in
@@ -306,14 +313,12 @@ const getOutput = (format, validCookies, domain, uri) => {
  */
 const getCookies = async (uri, format, callback, profileOrPath) => {
   setIterations();
-  const path = getPath(profileOrPath);
+  const cookiesPath = getPath(profileOrPath);
 
-  if (path instanceof Error) {
-    const error = path;
+  if (cookiesPath instanceof Error) {
+    const error = cookiesPath;
     return callback(error);
   }
-
-  db = new sqlite3.Database(path);
 
   if (format instanceof Function) {
     callback = format;
@@ -326,18 +331,22 @@ const getCookies = async (uri, format, callback, profileOrPath) => {
     return callback(new Error('Could not parse URI, format should be http://www.example.com/path/'));
   }
 
-  if (dbClosed) {
-    db = new sqlite3.Database(path);
-    dbClosed = false;
-  }
-
   getDerivedKey(function(err, derivedKey) {
     if (err) {
       return callback(err);
     }
 
+    // OPEN_READWRITE without OPEN_CREATE, so a missing file is an error and not a new empty database.
+    // If opening fails, sqlite3 never runs the statements queued below.
+    const db = new sqlite3.Database(cookiesPath, sqlite3.OPEN_READWRITE, function(err) {
+      if (err) {
+        callback(describeDatabaseError(err, cookiesPath));
+      }
+    });
+
     db.serialize(function() {
       const cookies = [];
+      let readError;
 
       const domain = tld.getDomain(uri);
 
@@ -356,7 +365,8 @@ const getCookies = async (uri, format, callback, profileOrPath) => {
           let encryptedValue;
 
           if (err) {
-            return callback(err);
+            readError = err;
+            return;
           }
 
           if (cookie.value === '' && cookie.encrypted_value.length > 0) {
@@ -389,7 +399,7 @@ const getCookies = async (uri, format, callback, profileOrPath) => {
 
           cookies.push(cookie);
         },
-        function() {
+        function(err) {
           let host = parsedUrl.hostname,
             path = parsedUrl.path,
             isSecure = parsedUrl.protocol.match('https');
@@ -424,9 +434,11 @@ const getCookies = async (uri, format, callback, profileOrPath) => {
 
           const output = getOutput(format, reversedCookies, domain, uri);
 
-          db.close(function(err) {
-            if (!err) {
-              dbClosed = true;
+          // sqlite3 reports a failed prepare to this function and a failed read to the row function above,
+          // possibly after this one; both have run by the time the database is closed
+          db.close(function() {
+            if (err || readError) {
+              return callback(describeDatabaseError(err || readError, cookiesPath));
             }
             return callback(null, output);
           });
