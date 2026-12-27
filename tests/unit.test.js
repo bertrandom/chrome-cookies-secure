@@ -7,7 +7,7 @@ const chrome = require('../index');
 const { createCookiesDb } = require('./sqlite');
 
 // Runs against a fixture Cookies database, so no browser is needed.
-// Key derivation still goes through the platform (keychain / DPAPI); on Linux the key is fixed, which is what CI uses.
+// tests/key-stores.js replaces the keychain and DPAPI; on Linux the key is fixed.
 const isLinux = process.platform === 'linux';
 
 const url = 'https://www.example.com/';

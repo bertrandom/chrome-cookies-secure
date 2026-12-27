@@ -4,12 +4,21 @@ on: [push, pull_request]
 
 jobs:
   unit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    # Windows cannot delete the fixtures while index.js leaves a Cookies handle open; #84 closes it, then drop this
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         # sqlite3 is a native module, so build and test it on several Node majors
         node-version: [20, 22, 24]
+        include:
+          - os: macos-latest
+            node-version: 24
+          - os: windows-latest
+            node-version: 24
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
