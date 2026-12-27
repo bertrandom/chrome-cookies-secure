@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const sqlite3 = require('sqlite3');
 const chrome = require('../index');
 const { createCookiesDb } = require('./sqlite');
 
@@ -108,6 +109,71 @@ describe('chrome-cookies-secure unit tests', function() {
 
   it('rejects urls it cannot parse', async () => {
     await assert.rejects(chrome.getCookiesPromised('not a url', 'object', cookiesPath), /Could not parse URI/);
+  });
+
+  describe('when the Cookies database cannot be read', function() {
+    let brokenDir;
+    let brokenPath;
+
+    beforeEach(function() {
+      brokenDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-cookies-secure-'));
+      brokenPath = path.join(brokenDir, 'Cookies');
+    });
+
+    afterEach(function() {
+      fs.rmSync(brokenDir, { recursive: true, force: true });
+    });
+
+    // Collects every callback call, so a second one is noticed too
+    const getErrors = () =>
+      new Promise((resolve) => {
+        const calls = [];
+        chrome.getCookies(url, 'object', (err) => {
+          calls.push(err);
+          setTimeout(() => resolve(calls), 50);
+        }, brokenPath);
+      });
+
+    it('reports a file that cannot be opened', async () => {
+      // A directory gives the same SQLITE_CANTOPEN as the file lock Chrome takes on Windows (#55)
+      fs.mkdirSync(brokenPath);
+      const errors = await getErrors();
+      assert.deepStrictEqual(errors.map((err) => err && err.code), ['SQLITE_CANTOPEN']);
+      assert.match(errors[0].message, /close it and try again/);
+    });
+
+    it('reports a database locked by another connection', async () => {
+      await createCookiesDb(brokenPath, rows);
+      const holder = new sqlite3.Database(brokenPath);
+      await new Promise((resolve, reject) =>
+        holder.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE', (err) => (err ? reject(err) : resolve()))
+      );
+
+      try {
+        const errors = await getErrors();
+        assert.deepStrictEqual(errors.map((err) => err && err.code), ['SQLITE_BUSY']);
+      } finally {
+        await new Promise((resolve) => holder.close(resolve));
+      }
+    });
+
+    it('reports a file that is not a database', async () => {
+      fs.writeFileSync(brokenPath, 'not a database'.repeat(100));
+      const errors = await getErrors();
+      assert.deepStrictEqual(errors.map((err) => err && err.code), ['SQLITE_NOTADB']);
+      assert.ok(errors[0].message.includes(brokenPath));
+    });
+
+    it('reports a database that is damaged after the first rows', async () => {
+      const longValue = 'x'.repeat(2000);
+      const manyRows = Array.from({ length: 20 }, (_, i) => ['.example.com', '/', 0, 0, `c${i}`, longValue, null]);
+      await createCookiesDb(brokenPath, manyRows);
+      const file = fs.readFileSync(brokenPath);
+      file.fill(0xff, file.length - 4096);
+      fs.writeFileSync(brokenPath, file);
+      const errors = await getErrors();
+      assert.deepStrictEqual(errors.map((err) => err && err.code), ['SQLITE_CORRUPT']);
+    });
   });
 
   it('decrypts Linux v10 encrypted cookies', async function() {
